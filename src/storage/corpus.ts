@@ -8,6 +8,10 @@ import type { MemberUse } from "../publication/lineage.js";
 import type { CorpusRow, Manifest, Plan } from "../publication/plan.js";
 import type { Partition } from "../publication/split.js";
 import { initialize } from "./schema.js";
+import type {
+  Clue, DeliveryHold, DeliveryRowRecord, Disclosure, IncidentRecord,
+  LedgerEntry, Partner, PartnerDeliveryRecord, SourceLink,
+} from "../deid/model.js";
 
 interface QuestionRow {
   id: string;
@@ -355,4 +359,300 @@ export class Corpus {
       id, partition,
     ).map((row) => decode<CorpusRow>(row.document));
   }
+
+  // ---- 去标识交付子系统 ----
+
+  addPartner(partner: Partner): void {
+    this.run(
+      "INSERT INTO partners (id, name, note, status, suspension_reason, actor, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      partner.id, partner.name, partner.note, partner.status, partner.suspensionReason,
+      partner.actor, partner.createdAt,
+    );
+  }
+
+  partner(id: string): Partner | undefined {
+    const row = this.one<{
+      id: string; name: string; note: string; status: Partner["status"];
+      suspension_reason: string; actor: string; created_at: string;
+    }>("SELECT * FROM partners WHERE id = ?", id);
+    return row && {
+      id: row.id, name: row.name, note: row.note, status: row.status,
+      suspensionReason: row.suspension_reason, actor: row.actor, createdAt: row.created_at,
+    };
+  }
+
+  partners(after: string, limit: number): Partner[] {
+    return this.all<{
+      id: string; name: string; note: string; status: Partner["status"];
+      suspension_reason: string; actor: string; created_at: string;
+    }>("SELECT * FROM partners WHERE id > ? ORDER BY id LIMIT ?", after, limit)
+      .map((row) => ({
+        id: row.id, name: row.name, note: row.note, status: row.status,
+        suspensionReason: row.suspension_reason, actor: row.actor, createdAt: row.created_at,
+      }));
+  }
+
+  setPartnerStatus(id: string, status: Partner["status"], reason: string): void {
+    this.run("UPDATE partners SET status = ?, suspension_reason = ? WHERE id = ?", status, reason, id);
+  }
+
+  addClue(clue: Clue): void {
+    this.run(
+      `INSERT INTO clues (id, item, revision, kind, referent, cluster, weight, facets,
+        start, end, quote, note, actor, created_at, status)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      clue.id, clue.itemId, clue.revision, clue.kind, clue.referent, clue.cluster,
+      clue.weight, JSON.stringify(clue.facets), clue.start, clue.end, clue.quote, clue.note,
+      clue.actor, clue.createdAt, clue.status,
+    );
+  }
+
+  clue(id: string): Clue | undefined {
+    const row = this.one<ClueRow>("SELECT * FROM clues WHERE id = ?", id);
+    return row && clueOf(row);
+  }
+
+  cluesForItem(itemId: string, revision?: number): Clue[] {
+    const rows = revision === undefined
+      ? this.all<ClueRow>("SELECT * FROM clues WHERE item = ? ORDER BY id", itemId)
+      : this.all<ClueRow>("SELECT * FROM clues WHERE item = ? AND revision = ? ORDER BY id", itemId, revision);
+    return rows.map(clueOf);
+  }
+
+  retractClue(id: string): void {
+    this.run("UPDATE clues SET status = 'retracted' WHERE id = ?", id);
+  }
+
+  addDisclosure(disclosure: Disclosure): void {
+    this.run(
+      `INSERT INTO disclosures (id, item, source_revision, text, note, draft_actor, created_at,
+        status, version, masks, review)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      disclosure.id, disclosure.itemId, disclosure.sourceRevision, disclosure.text, disclosure.note,
+      disclosure.draftActor, disclosure.createdAt, disclosure.status, disclosure.version,
+      JSON.stringify(disclosure.masks), disclosure.confirmation ? JSON.stringify(disclosure.confirmation) : null,
+    );
+  }
+
+  disclosure(id: string): Disclosure | undefined {
+    const row = this.one<DisclosureRow>("SELECT * FROM disclosures WHERE id = ?", id);
+    return row && disclosureOf(row);
+  }
+
+  disclosuresForItem(itemId: string): Disclosure[] {
+    return this.all<DisclosureRow>("SELECT * FROM disclosures WHERE item = ? ORDER BY id", itemId).map(disclosureOf);
+  }
+
+  saveDisclosureReview(id: string, status: Disclosure["status"], review: Disclosure["confirmation"]): void {
+    this.run("UPDATE disclosures SET status = ?, review = ? WHERE id = ?",
+      status, JSON.stringify(review), id);
+  }
+
+  addSourceLink(link: SourceLink): void {
+    this.run(
+      "INSERT INTO source_links (left_item, right_item, reason, note, actor, at) VALUES (?, ?, ?, ?, ?, ?)",
+      link.left, link.right, link.reason, link.note, link.actor, link.at,
+    );
+  }
+
+  sourceLinks(): SourceLink[] {
+    return this.all<{
+      left_item: string; right_item: string; reason: string; note: string; actor: string; at: string;
+    }>("SELECT * FROM source_links ORDER BY left_item, right_item")
+      .map((row) => ({
+        left: row.left_item, right: row.right_item, reason: row.reason,
+        note: row.note, actor: row.actor, at: row.at,
+      }));
+  }
+
+  addDelivery(delivery: PartnerDeliveryRecord, rows: DeliveryRowRecord[], ledger: LedgerEntry[]): void {
+    this.run(
+      `INSERT INTO partner_deliveries (id, partner, plan_fingerprint, actor, created_at, status, reason, incident, manifest)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      delivery.id, delivery.partner, delivery.planFingerprint, delivery.actor, delivery.createdAt,
+      delivery.status, delivery.reason, delivery.incidentId, JSON.stringify(delivery.manifest),
+    );
+    for (const row of rows) {
+      this.run(
+        "INSERT INTO delivery_rows (delivery, row_key, item, disclosure, partition, document) VALUES (?, ?, ?, ?, ?, ?)",
+        row.delivery, row.rowKey, row.item, row.disclosure, row.partition, JSON.stringify(row.document),
+      );
+    }
+    for (const entry of ledger) {
+      this.run(
+        `INSERT INTO partner_exposure_ledger
+          (partner, delivery, row_key, item, disclosure, clue, cluster, facet, weight, literal, at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        entry.partner, entry.delivery, entry.rowKey, entry.item, entry.disclosure, entry.clue,
+        entry.cluster, entry.facet, entry.weight, entry.literal, entry.at,
+      );
+    }
+  }
+
+  delivery(id: string): PartnerDeliveryRecord | undefined {
+    const row = this.one<{
+      id: string; partner: string; plan_fingerprint: string; actor: string; created_at: string;
+      status: PartnerDeliveryRecord["status"]; reason: string; incident: string | null; manifest: string;
+    }>("SELECT * FROM partner_deliveries WHERE id = ?", id);
+    return row && {
+      id: row.id, partner: row.partner, planFingerprint: row.plan_fingerprint, actor: row.actor,
+      createdAt: row.created_at, status: row.status, reason: row.reason, incidentId: row.incident,
+      manifest: decode<PartnerDeliveryRecord["manifest"]>(row.manifest),
+    };
+  }
+
+  deliveriesForPartner(partner: string, after: string, limit: number): PartnerDeliveryRecord[] {
+    return this.all<{
+      id: string; partner: string; plan_fingerprint: string; actor: string; created_at: string;
+      status: PartnerDeliveryRecord["status"]; reason: string; incident: string | null; manifest: string;
+    }>("SELECT * FROM partner_deliveries WHERE partner = ? AND id > ? ORDER BY id LIMIT ?",
+      partner, after, limit).map((row) => ({
+        id: row.id, partner: row.partner, planFingerprint: row.plan_fingerprint, actor: row.actor,
+        createdAt: row.created_at, status: row.status, reason: row.reason, incidentId: row.incident,
+        manifest: decode<PartnerDeliveryRecord["manifest"]>(row.manifest),
+      }));
+  }
+
+  deliveryRows(delivery: string): DeliveryRowRecord[] {
+    return this.all<{
+      delivery: string; row_key: string; item: string; disclosure: string;
+      partition: DeliveryRowRecord["partition"]; document: string;
+    }>("SELECT * FROM delivery_rows WHERE delivery = ? ORDER BY row_key", delivery)
+      .map((row) => ({
+        delivery: row.delivery, rowKey: row.row_key, item: row.item, disclosure: row.disclosure,
+        partition: row.partition, document: decode<DeliveryRowRecord["document"]>(row.document),
+      }));
+  }
+
+  deliveryRowsByItem(item: string): DeliveryRowRecord[] {
+    return this.all<{
+      delivery: string; row_key: string; item: string; disclosure: string;
+      partition: DeliveryRowRecord["partition"]; document: string;
+    }>("SELECT * FROM delivery_rows WHERE item = ? ORDER BY delivery, row_key", item)
+      .map((row) => ({
+        delivery: row.delivery, rowKey: row.row_key, item: row.item, disclosure: row.disclosure,
+        partition: row.partition, document: decode<DeliveryRowRecord["document"]>(row.document),
+      }));
+  }
+
+  deliveryRowsByDisclosure(disclosure: string): DeliveryRowRecord[] {
+    return this.all<{
+      delivery: string; row_key: string; item: string; disclosure: string;
+      partition: DeliveryRowRecord["partition"]; document: string;
+    }>("SELECT * FROM delivery_rows WHERE disclosure = ? ORDER BY delivery, row_key", disclosure)
+      .map((row) => ({
+        delivery: row.delivery, rowKey: row.row_key, item: row.item, disclosure: row.disclosure,
+        partition: row.partition, document: decode<DeliveryRowRecord["document"]>(row.document),
+      }));
+  }
+
+  addHold(hold: DeliveryHold): void {
+    this.run(
+      "INSERT INTO delivery_holds (id, delivery, row_key, incident, reason, actor, at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      hold.id, hold.delivery, hold.rowKey, hold.incident, hold.reason, hold.actor, hold.at,
+    );
+  }
+
+  holdsForDelivery(delivery: string): DeliveryHold[] {
+    return this.all<{
+      id: string; delivery: string; row_key: string | null; incident: string | null;
+      reason: string; actor: string; at: string;
+    }>("SELECT * FROM delivery_holds WHERE delivery = ? ORDER BY id", delivery)
+      .map((row) => ({
+        id: row.id, delivery: row.delivery, rowKey: row.row_key, incident: row.incident,
+        reason: row.reason, actor: row.actor, at: row.at,
+      }));
+  }
+
+  withholdDelivery(delivery: string): void {
+    this.run("UPDATE partner_deliveries SET status = 'withheld' WHERE id = ?", delivery);
+  }
+
+  addIncident(incident: IncidentRecord): void {
+    this.run(
+      `INSERT INTO incidents (id, kind, status, target, note, actor, at, diagnosis, resolution)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      incident.id, incident.kind, incident.status, JSON.stringify(incident.target), incident.note,
+      incident.actor, incident.at,
+      incident.diagnosis ? JSON.stringify(incident.diagnosis) : null,
+      incident.resolution ? JSON.stringify(incident.resolution) : null,
+    );
+  }
+
+  incident(id: string): IncidentRecord | undefined {
+    const row = this.one<{
+      id: string; kind: IncidentRecord["kind"]; status: IncidentRecord["status"];
+      target: string; note: string; actor: string; at: string;
+      diagnosis: string | null; resolution: string | null;
+    }>("SELECT * FROM incidents WHERE id = ?", id);
+    return row && incidentOf(row);
+  }
+
+  incidents(after: string, limit: number): IncidentRecord[] {
+    return this.all<{
+      id: string; kind: IncidentRecord["kind"]; status: IncidentRecord["status"];
+      target: string; note: string; actor: string; at: string;
+      diagnosis: string | null; resolution: string | null;
+    }>("SELECT * FROM incidents WHERE id > ? ORDER BY id LIMIT ?", after, limit).map(incidentOf);
+  }
+
+  resolveIncident(id: string, resolution: NonNullable<IncidentRecord["resolution"]>, status: IncidentRecord["status"]): void {
+    this.run("UPDATE incidents SET status = ?, resolution = ? WHERE id = ?",
+      status, JSON.stringify(resolution), id);
+  }
+
+  ledgerForPartner(partner: string): LedgerEntry[] {
+    return this.all<{
+      partner: string; delivery: string; row_key: string; item: string; disclosure: string;
+      clue: string; cluster: string; facet: string; weight: number; literal: string; at: string;
+    }>("SELECT * FROM partner_exposure_ledger WHERE partner = ? ORDER BY at, delivery, row_key", partner)
+      .map((row) => ({
+        partner: row.partner, delivery: row.delivery, rowKey: row.row_key, item: row.item,
+        disclosure: row.disclosure, clue: row.clue, cluster: row.cluster, facet: row.facet,
+        weight: row.weight, literal: row.literal, at: row.at,
+      }));
+  }
+}
+
+interface ClueRow {
+  id: string; item: string; revision: number; kind: Clue["kind"]; referent: Clue["referent"];
+  cluster: string; weight: number; facets: string; start: number; end: number; quote: string;
+  note: string; actor: string; created_at: string; status: Clue["status"];
+}
+
+function clueOf(row: ClueRow): Clue {
+  return {
+    id: row.id, itemId: row.item, revision: row.revision, kind: row.kind, referent: row.referent,
+    cluster: row.cluster, weight: row.weight, facets: decode<string[]>(row.facets),
+    start: row.start, end: row.end, quote: row.quote, note: row.note, actor: row.actor,
+    createdAt: row.created_at, status: row.status,
+  };
+}
+
+interface DisclosureRow {
+  id: string; item: string; source_revision: number; text: string; note: string;
+  draft_actor: string; created_at: string; status: Disclosure["status"]; version: number;
+  masks: string; review: string | null;
+}
+
+function disclosureOf(row: DisclosureRow): Disclosure {
+  return {
+    id: row.id, itemId: row.item, sourceRevision: row.source_revision, text: row.text, note: row.note,
+    draftActor: row.draft_actor, createdAt: row.created_at, status: row.status, version: row.version,
+    masks: decode<Disclosure["masks"]>(row.masks),
+    confirmation: row.review ? decode<Disclosure["confirmation"]>(row.review) : null,
+  };
+}
+
+function incidentOf(row: {
+  id: string; kind: IncidentRecord["kind"]; status: IncidentRecord["status"];
+  target: string; note: string; actor: string; at: string;
+  diagnosis: string | null; resolution: string | null;
+}): IncidentRecord {
+  return {
+    id: row.id, kind: row.kind, status: row.status, target: decode<Record<string, unknown>>(row.target),
+    note: row.note, actor: row.actor, at: row.at,
+    diagnosis: row.diagnosis ? decode<IncidentRecord["diagnosis"]>(row.diagnosis) : null,
+    resolution: row.resolution ? decode<NonNullable<IncidentRecord["resolution"]>>(row.resolution) : null,
+  };
 }

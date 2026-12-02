@@ -92,6 +92,120 @@ CREATE TABLE requests (
 ) STRICT;
 `;
 
+// 去标识交付子系统：合作方、线索标记、披露稿与复核、同源链接、
+// 合作方批次交付、逐行留存、停止领取、馆务事件和累计暴露账本。
+const deidSchema = `
+CREATE TABLE IF NOT EXISTS partners (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  note TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('active','suspended')),
+  suspension_reason TEXT NOT NULL DEFAULT '',
+  actor TEXT NOT NULL,
+  created_at TEXT NOT NULL
+) STRICT;
+CREATE TABLE IF NOT EXISTS clues (
+  id TEXT PRIMARY KEY,
+  item TEXT NOT NULL REFERENCES questions(id),
+  revision INTEGER NOT NULL CHECK (revision > 0),
+  kind TEXT NOT NULL CHECK (kind IN ('name','contact','quasi')),
+  referent TEXT NOT NULL CHECK (referent IN ('visitor','relayed_visitor','venue','exhibit','organization')),
+  cluster TEXT NOT NULL DEFAULT '',
+  weight INTEGER NOT NULL CHECK (weight BETWEEN 1 AND 5),
+  facets TEXT NOT NULL,
+  start INTEGER NOT NULL CHECK (start >= 0),
+  end INTEGER NOT NULL CHECK (end > start),
+  quote TEXT NOT NULL,
+  note TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('active','retracted'))
+) STRICT;
+CREATE INDEX IF NOT EXISTS clues_by_item ON clues(item, revision, id);
+CREATE TABLE IF NOT EXISTS disclosures (
+  id TEXT PRIMARY KEY,
+  item TEXT NOT NULL REFERENCES questions(id),
+  source_revision INTEGER NOT NULL CHECK (source_revision > 0),
+  text TEXT NOT NULL,
+  note TEXT NOT NULL,
+  draft_actor TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('pending','confirmed','rejected')),
+  version INTEGER NOT NULL CHECK (version > 0),
+  masks TEXT NOT NULL,
+  review TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS disclosures_by_item ON disclosures(item, id);
+CREATE TABLE IF NOT EXISTS source_links (
+  left_item TEXT NOT NULL REFERENCES questions(id),
+  right_item TEXT NOT NULL REFERENCES questions(id),
+  reason TEXT NOT NULL,
+  note TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  at TEXT NOT NULL,
+  PRIMARY KEY (left_item, right_item)
+) STRICT;
+CREATE TABLE IF NOT EXISTS partner_deliveries (
+  id TEXT PRIMARY KEY,
+  partner TEXT NOT NULL REFERENCES partners(id),
+  plan_fingerprint TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('issued','withheld')),
+  reason TEXT NOT NULL DEFAULT '',
+  incident TEXT,
+  manifest TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS deliveries_by_partner ON partner_deliveries(partner, id);
+CREATE TABLE IF NOT EXISTS delivery_rows (
+  delivery TEXT NOT NULL REFERENCES partner_deliveries(id),
+  row_key TEXT NOT NULL,
+  item TEXT NOT NULL REFERENCES questions(id),
+  disclosure TEXT NOT NULL REFERENCES disclosures(id),
+  partition TEXT NOT NULL CHECK (partition IN ('train','holdout')),
+  document TEXT NOT NULL,
+  PRIMARY KEY (delivery, row_key)
+) STRICT;
+CREATE INDEX IF NOT EXISTS delivery_rows_by_item ON delivery_rows(item);
+CREATE INDEX IF NOT EXISTS delivery_rows_by_disclosure ON delivery_rows(disclosure);
+CREATE TABLE IF NOT EXISTS delivery_holds (
+  id TEXT PRIMARY KEY,
+  delivery TEXT NOT NULL REFERENCES partner_deliveries(id),
+  row_key TEXT,
+  incident TEXT,
+  reason TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  at TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS holds_by_delivery ON delivery_holds(delivery);
+CREATE TABLE IF NOT EXISTS incidents (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL CHECK (kind IN ('missed_redaction','shared_source','cumulative_exposure','other')),
+  status TEXT NOT NULL CHECK (status IN ('open','diagnosed','remediated','closed')),
+  target TEXT NOT NULL,
+  note TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  at TEXT NOT NULL,
+  diagnosis TEXT,
+  resolution TEXT
+) STRICT;
+CREATE TABLE IF NOT EXISTS partner_exposure_ledger (
+  partner TEXT NOT NULL REFERENCES partners(id),
+  delivery TEXT NOT NULL,
+  row_key TEXT NOT NULL,
+  item TEXT NOT NULL,
+  disclosure TEXT NOT NULL,
+  clue TEXT NOT NULL,
+  cluster TEXT NOT NULL,
+  facet TEXT NOT NULL,
+  weight INTEGER NOT NULL,
+  literal TEXT NOT NULL,
+  at TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS exposure_by_partner_cluster ON partner_exposure_ledger(partner, cluster);
+CREATE INDEX IF NOT EXISTS exposure_by_partner ON partner_exposure_ledger(partner);
+`;
+
 export function initialize(db: DatabaseSync): void {
   db.exec("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;");
   const version = () => Number(db.prepare("PRAGMA user_version").get()?.user_version);
@@ -102,8 +216,9 @@ export function initialize(db: DatabaseSync): void {
       const current = version();
       if (current === 0) {
         db.exec(schema);
-        db.exec("PRAGMA user_version = 1");
-      } else if (current !== 1) {
+        db.exec(deidSchema);
+        db.exec("PRAGMA user_version = 2");
+      } else if (current !== 2) {
         throw new Error(`不支持的语料数据库版本 ${current}`);
       }
       db.exec("COMMIT");
@@ -111,7 +226,18 @@ export function initialize(db: DatabaseSync): void {
       db.exec("ROLLBACK");
       throw error;
     }
-  } else if (initial !== 1) {
+  } else if (initial === 1) {
+    // 任务 01/02 的库：追加去标识子系统表并升级版本。
+    db.exec("BEGIN IMMEDIATE");
+    try {
+      db.exec(deidSchema);
+      db.exec("PRAGMA user_version = 2");
+      db.exec("COMMIT");
+    } catch (error) {
+      db.exec("ROLLBACK");
+      throw error;
+    }
+  } else if (initial !== 2) {
     throw new Error(`不支持的语料数据库版本 ${initial}`);
   }
   db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;");

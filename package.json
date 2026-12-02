@@ -10,7 +10,8 @@
     "build": "node node_modules/typescript/bin/tsc -p tsconfig.json",
     "start": "node dist/src/main.js",
     "test": "npm run build && node --test dist/tests/*.test.js",
-    "acceptance": "node dist/tests/demo.js"
+    "acceptance": "node dist/tests/demo.js",
+    "acceptance:deid": "npm run build && node dist/tests/deid-demo.js"
   },
   "devDependencies": {
     "@types/node": "22.15.3",

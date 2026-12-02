@@ -9,7 +9,7 @@ import { expectLive, expectVersion, newQuestion, reviseQuestion, type Question }
 import { adjudicate, carryDecision, receiveVote, stateOf, type Vote } from "./review.js";
 import { readTaxonomy, type Taxonomy } from "./taxonomy.js";
 
-export const roles = ["editor", "reviewer", "adjudicator", "publisher", "reader"] as const;
+export const roles = ["editor", "reviewer", "adjudicator", "publisher", "reader", "partner"] as const;
 export interface Actor {
   id: string;
   role: typeof roles[number];
